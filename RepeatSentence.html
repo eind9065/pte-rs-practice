@@ -76,9 +76,14 @@
 
     <div class="row" style="margin-top:14px">
       <button class="primary big" id="startBtn">&#9654; Start</button>
-      <button class="danger big hidden" id="stopBtn">&#9632; Stop recording</button>
-      <button id="replayBtn" title="Play the question again (no recording)">&#128264; Question</button>
+      <button class="danger big hidden" id="stopBtn">&#9632; Stop</button>
+      <button id="replayBtn" title="Hear the question again">&#8635; Replay question</button>
     </div>
+    <div class="row" style="margin-top:12px">
+      <label class="chk"><input type="checkbox" id="showWords"> show words</label>
+      <label class="chk"><input type="checkbox" id="skipAnswer"> skip answering (listen only)</label>
+    </div>
+    <div class="sentence hidden" id="sentence"></div>
   </div>
 
   <div class="card hidden" id="resultCard">
@@ -94,17 +99,8 @@
   </div>
 
   <div class="card">
-    <div class="row" style="justify-content:space-between">
-      <strong>Sentence</strong>
-      <button id="revealBtn">Show</button>
-    </div>
-    <div class="sentence hidden" id="sentence"></div>
-  </div>
-
-  <div class="card">
     <strong>Settings</strong>
     <div class="row" style="margin-top:8px">
-      <label class="chk"><input type="checkbox" id="autoReveal"> show sentence after answering</label>
       <label class="chk"><input type="checkbox" id="autoNext"> auto-advance to next question</label>
       <label class="chk"><input type="checkbox" id="useSR"> auto-score with speech recognition</label>
     </div>
@@ -142,15 +138,16 @@ const localFiles = new Map();          // id -> File (offline mode)
 let order = store.get("order", "desc");
 let list = [];                          // DATA sorted per order
 let idx = 0;
-let busy = false, cancelFlag = false;
+let busy = false, cancelFlag = false, replayFlag = false;
+let phase = "idle";                     // idle | prep | play | rec | wait
 let stream = null, recorder = null, chunks = [], answerBlob = null, answerUrl = null;
 let audioCtx = null, analyser = null;
 const qAudio = new Audio();
 qAudio.preload = "auto";
 
-["autoReveal", "autoNext", "skipDone", "useSR"].forEach((k) => {
-  $(k).checked = store.get(k, k === "autoReveal");
-  $(k).onchange = () => store.set(k, $(k).checked);
+["showWords", "skipAnswer", "autoNext", "skipDone", "useSR"].forEach((k) => {
+  $(k).checked = store.get(k, false);
+  $(k).onchange = () => { store.set(k, $(k).checked); if (k === "showWords") applyWords(); };
 });
 ["prepSec", "maxSec", "silSec"].forEach((k) => {
   $(k).value = String(store.get(k, $(k).value));
@@ -174,8 +171,7 @@ function show() {
   $("donePill").textContent = done.has(it[0]) ? "done" : "new";
   $("donePill").classList.toggle("ok", done.has(it[0]));
   $("sentence").textContent = it[1];
-  $("sentence").classList.add("hidden");
-  $("revealBtn").textContent = "Show";
+  applyWords();
   $("resultCard").classList.add("hidden");
   $("score").classList.add("hidden");
   setStatus("Press Start", "");
@@ -185,15 +181,15 @@ function show() {
   qAudio.src = srcFor(it);
   store.set("last", it[0]);
 }
-function move(step) {
-  if (busy) return;
+function step(dir) {
   let i = idx;
-  for (let n = 0; n < list.length; n++) {
-    i = (i + step + list.length) % list.length;
-    if (!$("skipDone").checked || !done.has(list[i][0])) break;
+  for (let n = 1; n < list.length; n++) {
+    i = (i + dir + list.length) % list.length;
+    if (!$("skipDone").checked || !done.has(list[i][0])) { idx = i; show(); return true; }
   }
-  idx = i; show();
+  return false;
 }
+function move(dir) { if (!busy) step(dir); }
 function goId(id) {
   const i = list.findIndex((x) => x[0] === id);
   if (i < 0) { alert("No question #" + id); return; }
@@ -202,6 +198,25 @@ function goId(id) {
 function setStatus(t, cls) { const s = $("status"); s.textContent = t; s.className = "status " + (cls || ""); }
 function setBar(p, rec) { $("bar").firstElementChild.style.width = Math.max(0, Math.min(100, p)) + "%"; $("bar").classList.toggle("rec", !!rec); }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function wait(ms) {               // sleep that the Stop button can interrupt
+  const end = performance.now() + ms;
+  while (performance.now() < end) { if (cancelFlag) throw "cancel"; await sleep(50); }
+  if (cancelFlag) throw "cancel";
+}
+function applyWords() {                 // words are only ever visible while "show words" is ticked
+  const on = $("showWords").checked;
+  $("sentence").classList.toggle("hidden", !on);
+  const w = $("scoreWords"); if (w) w.classList.toggle("hidden", !on);
+}
+function setPhase(p) {
+  phase = p; busy = p !== "idle";
+  $("startBtn").classList.toggle("hidden", busy);
+  $("stopBtn").classList.toggle("hidden", !busy);
+  $("stopBtn").textContent = p === "rec" ? "\u25A0 Stop recording" : "\u25A0 Stop";
+  $("replayBtn").disabled = p === "prep" || p === "wait";
+  $("level").classList.toggle("hidden", p !== "rec");
+  ["prevBtn", "nextBtn", "randBtn", "goBtn", "order"].forEach((b) => $(b).disabled = busy);
+}
 
 async function ensureMic() {
   if (stream && stream.active) return stream;
@@ -232,46 +247,70 @@ function level() {
 
 async function start() {
   if (busy) return;
-  busy = true; cancelFlag = false;
-  $("startBtn").disabled = true; $("replayBtn").disabled = true;
-  ["prevBtn", "nextBtn", "randBtn", "goBtn"].forEach((b) => $(b).disabled = true);
-  $("resultCard").classList.add("hidden");
-  $("sentence").classList.add("hidden"); $("revealBtn").textContent = "Show";
+  cancelFlag = false;
+  setPhase("prep");
   try {
-    await ensureMic();
-    if (audioCtx.state === "suspended") await audioCtx.resume();
-    // 1) preparation countdown
-    const prep = +$("prepSec").value;
-    for (let t = prep; t > 0; t--) { setStatus(`Beginning in ${t}…`, ""); setBar(100 * (prep - t) / prep); await sleep(1000); if (cancelFlag) throw "cancel"; }
-    // 2) play question
-    setStatus("Listening…", "play"); setBar(0);
-    qAudio.currentTime = 0;
-    await qAudio.play();
-    await new Promise((res, rej) => {
-      const tick = setInterval(() => { if (qAudio.duration) setBar(100 * qAudio.currentTime / qAudio.duration); if (cancelFlag) { qAudio.pause(); clearInterval(tick); rej("cancel"); } }, 100);
-      qAudio.onended = () => { clearInterval(tick); setBar(100); res(); };
-      qAudio.onerror = () => { clearInterval(tick); rej(new Error("Audio could not be loaded")); };
-    });
-    // 3) record
-    await beep();
-    await record();
-    done.add(cur()[0]); store.set("done", [...done]);
-    $("donePill").textContent = "done"; $("donePill").classList.add("ok");
-    $("progress").textContent = `${done.size} / ${DATA.length} done`;
-    setStatus("Done — listen to your answer", "done"); setBar(100);
-    $("resultCard").classList.remove("hidden");
-    if ($("autoReveal").checked) reveal(true);
-    if ($("autoNext").checked) { await sleep(1500); busy = false; move(1); await sleep(400); return start(); }
+    for (;;) {
+      await runOne();
+      if (!$("autoNext").checked) break;
+      setPhase("wait");
+      await wait(1500);
+      if (!$("autoNext").checked || !step(1)) break;
+    }
   } catch (e) {
     if (e !== "cancel") { setStatus(String(e.message || e), ""); console.error(e); }
     else setStatus("Stopped", "");
   } finally {
-    busy = false;
-    $("startBtn").disabled = false; $("replayBtn").disabled = false;
-    ["prevBtn", "nextBtn", "randBtn", "goBtn"].forEach((b) => $(b).disabled = false);
-    $("stopBtn").classList.add("hidden"); $("startBtn").classList.remove("hidden");
-    $("level").classList.add("hidden");
+    setPhase("idle");
   }
+}
+
+async function runOne() {
+  setPhase("prep");
+  $("resultCard").classList.add("hidden");
+  $("answerAudio").pause(); qAudio.pause();
+  if (!$("skipAnswer").checked) await ensureMic();   // listen-only mode never asks for the mic
+  const prep = +$("prepSec").value;
+  for (let t = prep; t > 0; t--) { setStatus(`Beginning in ${t}…`, ""); setBar(100 * (prep - t) / prep); await wait(1000); }
+  do {
+    replayFlag = false;
+    await playQuestion();
+    if ($("skipAnswer").checked) { setStatus("Question finished", "done"); return; }
+    setPhase("wait");
+    await ensureMic();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    await beep();
+    if (cancelFlag) throw "cancel";
+    await record();
+  } while (replayFlag);                              // Replay pressed while recording: hear it again, answer again
+  done.add(cur()[0]); store.set("done", [...done]);
+  $("donePill").textContent = "done"; $("donePill").classList.add("ok");
+  $("progress").textContent = `${done.size} / ${DATA.length} done`;
+  setStatus("Done — listen to your answer", "done"); setBar(100);
+  $("resultCard").classList.remove("hidden");
+}
+
+function playQuestion() {
+  setPhase("play"); setStatus("Listening…", "play"); setBar(0);
+  return new Promise((res, rej) => {
+    const finish = (fn, v) => { clearInterval(tick); qAudio.onended = qAudio.onerror = null; fn(v); };
+    const tick = setInterval(() => {
+      if (cancelFlag) { qAudio.pause(); finish(rej, "cancel"); }
+      else if (qAudio.duration) setBar(100 * qAudio.currentTime / qAudio.duration);
+    }, 100);
+    qAudio.onended = () => { setBar(100); finish(res); };
+    qAudio.onerror = () => finish(rej, new Error("Audio could not be loaded"));
+    qAudio.currentTime = 0;
+    qAudio.play().catch((e) => { if (e.name !== "AbortError") finish(rej, e); });
+  });
+}
+
+function replay() {
+  if (phase === "rec") { replayFlag = true; recorder.stop(); return; }
+  if (phase !== "idle" && phase !== "play") return;
+  if (phase === "idle") { $("answerAudio").pause(); qAudio.onended = null; }
+  qAudio.currentTime = 0;
+  qAudio.play().catch((e) => { if (e.name !== "AbortError") setStatus(e.message, ""); });
 }
 
 function record() {
@@ -290,6 +329,8 @@ function record() {
       } catch { rec = null; }
     }
     recorder.onstop = async () => {
+      setPhase("wait");
+      if (replayFlag) { if (rec) { try { rec.abort(); } catch {} } resolve(); return; }   // discard this take
       if (rec) { try { rec.stop(); } catch {} await sleep(700); }
       answerBlob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
       if (answerUrl) URL.revokeObjectURL(answerUrl);
@@ -299,8 +340,7 @@ function record() {
       resolve();
     };
     recorder.start(250);
-    $("startBtn").classList.add("hidden"); $("stopBtn").classList.remove("hidden");
-    $("level").classList.remove("hidden");
+    setPhase("rec");
     const max = +$("maxSec").value * 1000, sil = +$("silSec").value * 1000;
     const t0 = performance.now();
     let spoke = false, lastLoud = t0;
@@ -332,20 +372,15 @@ function showScore(said) {
   }
   const n = dp[ref.length][hyp.length], pct = ref.length ? Math.round(100 * n / ref.length) : 0;
   const content = pct === 100 ? 3 : pct >= 50 ? 2 : pct > 0 ? 1 : 0;
-  $("score").innerHTML = `Content (estimate): <b>${content}/3</b> — ${n}/${ref.length} words in order (${pct}%)<br>` +
+  $("score").innerHTML = `Content (estimate): <b>${content}/3</b> — ${n}/${ref.length} words in order (${pct}%)<div id="scoreWords">` +
     ref.map((w, i) => `<span class="${hit[i] ? "w-ok" : "w-miss"}">${w}</span>`).join(" ") +
-    `<br><span class="muted">Heard: “${said || "(nothing recognised)"}”</span>`;
+    `</div><span class="muted">Heard: “${said || "(nothing recognised)"}”</span>`;
   $("score").classList.remove("hidden");
-}
-
-function reveal(force) {
-  const h = force ? false : !$("sentence").classList.contains("hidden");
-  $("sentence").classList.toggle("hidden", h);
-  $("revealBtn").textContent = h ? "Show" : "Hide";
+  applyWords();
 }
 
 $("startBtn").onclick = start;
-$("stopBtn").onclick = () => { if (recorder && recorder.state === "recording") recorder.stop(); };
+$("stopBtn").onclick = () => { if (phase === "rec") recorder.stop(); else cancelFlag = true; };
 $("prevBtn").onclick = () => move(-1);
 $("nextBtn").onclick = () => move(1);
 $("randBtn").onclick = () => {
@@ -357,8 +392,7 @@ $("randBtn").onclick = () => {
 $("goBtn").onclick = () => { const v = parseInt($("jump").value, 10); if (v) goId(v); };
 $("jump").onkeydown = (e) => { if (e.key === "Enter") $("goBtn").click(); };
 $("order").onchange = () => { const id = cur()[0]; order = $("order").value; store.set("order", order); buildList(); goId(id); };
-$("replayBtn").onclick = () => { if (busy) return; qAudio.currentTime = 0; qAudio.play().catch((e) => setStatus(e.message, "")); };
-$("revealBtn").onclick = () => reveal(false);
+$("replayBtn").onclick = replay;
 $("playBoth").onclick = async () => {
   qAudio.currentTime = 0; await qAudio.play();
   await new Promise((r) => (qAudio.onended = r));
@@ -390,14 +424,16 @@ function loadFiles(files) {
 $("folderInput").onchange = (e) => loadFiles(e.target.files);
 $("filesInput").onchange = (e) => loadFiles(e.target.files);
 
-// Keyboard: Space = start/stop, ←/→ = prev/next, R = random, S = show sentence
+// Keyboard: Space = start/stop, P = replay question, ←/→ = prev/next, R = random, S = show words
 document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-  if (e.code === "Space") { e.preventDefault(); if (recorder && recorder.state === "recording") $("stopBtn").click(); else if (!busy) start(); }
+  if (e.code === "Space") { e.preventDefault(); if (busy) $("stopBtn").click(); else start(); }
+  else if (e.key === "p" || e.key === "P") replay();
   else if (e.key === "ArrowRight") move(1);
   else if (e.key === "ArrowLeft") move(-1);
   else if (e.key === "r" || e.key === "R") $("randBtn").click();
-  else if (e.key === "s" || e.key === "S") reveal(false);
+  else if (e.key === "s" || e.key === "S") $("showWords").click();
 });
 
 buildList();
